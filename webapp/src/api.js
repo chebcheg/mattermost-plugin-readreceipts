@@ -51,9 +51,16 @@ function parse(data, channelId) {
     return data;
 }
 
+// Записи ленты активности («user-activity-…») — не сообщения: сервер отвечает
+// на них 404, а опрос повторялся бы каждую минуту на каждую такую запись.
+function isRealPostId(postId) {
+    return Boolean(postId) && !postId.startsWith('user-activity-');
+}
+
 // requestStatus(postId, channelId) — запрос статуса поста. limit не передаём:
 // размер страницы задаёт настройка плагина на сервере, иначе она мертва.
 export function requestStatus(postId, channelId, force = false) {
+    if (!isRealPostId(postId)) return Promise.resolve(null);
     const now = Date.now();
     const cached = cache.get(postId);
     if (!force && cached && now - (fetchedAt.get(postId) || 0) < FRESH_MS) {
@@ -165,19 +172,48 @@ function stopSlowTimer() {
 const READ_ENDPOINT = '/plugins/com.mattermost.plugin-readreceipts/api/v1/read';
 const READ_FLUSH_MS = 700;
 const READ_MAX_BATCH = 100;
+// Эндпоинт может не отвечать по внешним причинам: устаревшая серверная часть,
+// сеть, 502 за прокси. Без предела клиент повторял бы отправку вечно — по
+// запросу каждые 2 секунды на пост, то есть десятки тысяч 404/502 в сутки.
+const READ_MAX_ATTEMPTS = 5;
+const READ_BACKOFF_MS = 2000; // 2 с, дальше удвоение
+const READ_BACKOFF_MAX_MS = 32000;
 
 const readSent = new Set(); // посты, о которых уже сообщили в этой сессии
 const readPending = new Set();
+const readFailed = new Set(); // сдались: не пробуем до перезагрузки страницы
+const readAttempts = new Map(); // postId -> номер неудачной попытки
 let readTimer = null;
 
 // markRead сообщает серверу, что сообщение только что показано этому
 // пользователю. Сервер записывает время лишь однажды, поэтому повторные вызовы
 // безопасны; readSent нужен только чтобы не гонять лишние запросы.
 export function markRead(postId) {
-    if (!postId || readSent.has(postId) || readPending.has(postId)) return;
+    if (!isRealPostId(postId) || readSent.has(postId) || readPending.has(postId) || readFailed.has(postId)) return;
     readPending.add(postId);
     if (readTimer) return;
     readTimer = setTimeout(flushRead, READ_FLUSH_MS);
+}
+
+// Пауза перед следующей попыткой: 2, 4, 8, 16, 32 секунды. Ориентируемся на
+// самую «молодую» попытку среди ожидающих, чтобы свежие посты не ждали чужой
+// backoff.
+function nextReadDelay() {
+    let min = 1;
+    let first = true;
+    readPending.forEach((id) => {
+        const n = readAttempts.get(id) || 1;
+        if (first || n < min) {
+            min = n;
+            first = false;
+        }
+    });
+    return Math.max(Math.min(READ_BACKOFF_MS * 2 ** (min - 1), READ_BACKOFF_MAX_MS), READ_FLUSH_MS);
+}
+
+function scheduleReadFlush() {
+    if (readTimer || readPending.size === 0) return;
+    readTimer = setTimeout(flushRead, nextReadDelay());
 }
 
 function flushRead() {
@@ -196,12 +232,22 @@ function flushRead() {
         body: JSON.stringify({post_ids: ids}),
     }).then((res) => {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        ids.forEach((id) => readSent.add(id));
+        ids.forEach((id) => {
+            readSent.add(id);
+            readAttempts.delete(id);
+        });
     }).catch(() => {
-        ids.forEach((id) => readPending.add(id));
+        ids.forEach((id) => {
+            const attempt = (readAttempts.get(id) || 0) + 1;
+            if (attempt >= READ_MAX_ATTEMPTS) {
+                readFailed.add(id);
+                readAttempts.delete(id);
+                return;
+            }
+            readAttempts.set(id, attempt);
+            readPending.add(id);
+        });
     }).then(() => {
-        if (readPending.size > 0 && !readTimer) {
-            readTimer = setTimeout(flushRead, READ_FLUSH_MS * 3);
-        }
+        scheduleReadFlush();
     });
 }

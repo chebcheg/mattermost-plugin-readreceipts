@@ -2,7 +2,7 @@
   "id": "com.mattermost.plugin-readreceipts",
   "name": "Read Receipts",
   "description": "Статусы прочтения в духе официального дизайна Mattermost: галочки у времени сообщения и список прочитавших по клику.",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "min_server_version": "11.9.0",
   "server": {
     "executables": {
